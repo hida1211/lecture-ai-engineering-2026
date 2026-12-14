@@ -32,9 +32,21 @@ BASELINE = ROOT / "data" / "eval" / "lec08_baseline.json"
 MLFLOW_DIR = ROOT / ".cache" / "mlflow"
 EXPERIMENT = "lec08-gate"
 
-# 回答の中の出典「第N回・PDF p.N」。N（回）を取り出す
-CITATION = re.compile(r"第\s*(\d+)\s*回\s*[・･、,]?\s*PDF\s*p\.?\s*\d+")
-CHECK_NAMES = {"citation": "出典", "searched": "検索", "no_search_error": "検索エラーなし", "expected_lecture": "根拠の回"}
+# 「第N回・PDF p.N」。列挙と明示的な範囲は、同じ出典の回に対応させる。
+PAGE = r"p\.?\s*\d+(?:\s*[-–〜～]\s*(?:p\.?\s*)?\d+)?"
+CITATION = re.compile(
+    rf"第\s*(?P<lecture>\d+)\s*回\s*[・･、,]?\s*PDF\s*"
+    rf"(?P<pages>{PAGE}(?:\s*[,、，]\s*{PAGE})*)",
+    re.IGNORECASE,
+)
+PAGE_RANGE = re.compile(r"p\.?\s*(\d+)(?:\s*[-–〜～]\s*(?:p\.?\s*)?(\d+))?", re.IGNORECASE)
+CHECK_NAMES = {
+    "citation": "出典",
+    "searched": "検索",
+    "no_search_error": "検索エラーなし",
+    "expected_lecture": "根拠の回",
+    "cited_pages_retrieved": "出典のページ",
+}
 
 # 答えを決めるもの（モデル・指示・参照データ・行動・物差し）と、run に記録する項目の対応
 CATEGORIES = {
@@ -43,6 +55,7 @@ CATEGORIES = {
     "参照データ": ["index_sha", "embedding_model", "rag_top_k"],
     "行動（ツール）": ["tools_sha"],
     "物差し（評価セット）": ["eval_set", "eval_set_sha"],
+    "物差し（判定ルール）": ["judge"],
 }
 
 
@@ -120,7 +133,7 @@ def fingerprint(agent_module, config: dict) -> dict:
         "rag_top_k": app_config.RAG_TOP_K,
         "eval_set": f"{config['eval_set']} {config['eval_set_version']}",
         "eval_set_sha": sha((ROOT / config["eval_set"]).read_bytes()),
-        "judge": "ルール判定（LLM 採点なし）",
+        "judge": "ルール判定（LLM 採点なし・検索結果と出典ページを照合）",
     }
 
 
@@ -156,13 +169,28 @@ def check_answer(answer: str, called: list[str], search_errors: list[str], expec
 
     retrieved は、検索で取得したページの (回, ページ) の集まり。例: {(2, 51), (2, 52)}
     """
-    cited = {int(n) for n in CITATION.findall(answer)}
-    # TODO(第8回 宿題・実装): 回答に書いたページが retrieved に含まれるかを確かめるルールを足そう
+    cited = []
+    for citation in CITATION.finditer(answer):
+        lecture = int(citation["lecture"])
+        for page in PAGE_RANGE.finditer(citation["pages"]):
+            first = int(page[1])
+            last = int(page[2]) if page[2] else first
+            cited.append((lecture, first, last))
+
+    def all_pages_retrieved(lecture: int, first: int, last: int) -> bool:
+        # 区間の長さは、該当する取得済みページの数と比較する。巨大な範囲は展開しない。
+        return 1 <= first <= last and sum(
+            l == lecture and first <= p <= last for l, p in retrieved
+        ) == last - first + 1
+
     return {
         "citation": bool(cited),
         "searched": "search_materials" in called,
         "no_search_error": not search_errors,
-        "expected_lecture": expect_lecture in cited,
+        "expected_lecture": any(lecture == expect_lecture for lecture, _, _ in cited),
+        "cited_pages_retrieved": bool(cited) and all(
+            all_pages_retrieved(*citation) for citation in cited
+        ),
     }
 
 
